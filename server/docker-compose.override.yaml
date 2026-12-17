@@ -1,0 +1,25 @@
+services:
+  embed-relay:
+    image: python:3.12-slim
+    working_dir: /srv
+    command: ["python", "/srv/embedrelay.py"]
+    env_file:
+      - .env
+    environment:
+      UPSTREAM_BASE_URL: https://api.tu-zi.com
+    volumes:
+      - ./embedrelay.py:/srv/embedrelay.py:ro
+    networks:
+      - mem0_network
+    restart: unless-stopped
+
+  mem0:
+    environment:
+      # CORS 白名单：逗号分隔（main.py 已支持按逗号拆分）
+      DASHBOARD_URL: http://192.168.159.106:3000,http://localhost:3000
+
+  mem0-dashboard:
+    environment:
+      NEXT_PUBLIC_API_URL: http://192.168.159.106:8888
+      # 让 shouldUseSecureCookie() 判定 http 场景 → cookie 不带 Secure，浏览器才会存
+      DASHBOARD_URL: http://192.168.159.106:3000
