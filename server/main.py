@@ -1,7 +1,9 @@
 import asyncio
+import json
 import logging
 import os
 import time
+from datetime import date, datetime, timezone
 from typing import Any, Dict, List, Optional
 
 import telemetry
@@ -386,12 +388,14 @@ def add_memory(memory_create: MemoryCreate, _auth=Depends(verify_auth)):
 
 
 ALL_MEMORIES_LIMIT = 1000
+MAX_MEMORIES_PAGE_SIZE = 500
+DEFAULT_MEMORIES_PAGE_SIZE = 100
 _RESERVED_PAYLOAD_KEYS = {"data", "user_id", "agent_id", "run_id", "hash", "created_at", "updated_at", "expiration_date"}
 
 
-def _serialize_memory(row: Any) -> Dict[str, Any]:
+def _serialize_memory(row: Any, include_vector: bool = False) -> Dict[str, Any]:
     payload = getattr(row, "payload", None) or {}
-    return {
+    item = {
         "id": getattr(row, "id", None),
         "memory": payload.get("data"),
         "user_id": payload.get("user_id"),
@@ -403,12 +407,91 @@ def _serialize_memory(row: Any) -> Dict[str, Any]:
         "created_at": payload.get("created_at"),
         "updated_at": payload.get("updated_at"),
     }
+    if include_vector:
+        item["vector"] = getattr(row, "vector", None)
+    return item
 
 
-def _list_all_memories(limit: int = ALL_MEMORIES_LIMIT) -> Dict[str, Any]:
-    results = get_memory_instance().vector_store.list(top_k=limit)
-    rows = results[0] if results and isinstance(results, list) and isinstance(results[0], list) else results or []
-    return {"results": [_serialize_memory(row) for row in rows]}
+def _unwrap_rows(results: Any) -> List[Any]:
+    if isinstance(results, list) and results and isinstance(results[0], list):
+        return results[0]
+    return results or []
+
+
+def _parse_memories_filters(raw: Optional[str]) -> Dict[str, Any]:
+    if raw is None or not raw.strip():
+        return {}
+    try:
+        parsed = json.loads(raw)
+    except json.JSONDecodeError as exc:
+        raise HTTPException(status_code=400, detail="filters must be a JSON object.") from exc
+    if not isinstance(parsed, dict):
+        raise HTTPException(status_code=400, detail="filters must be a JSON object.")
+    return parsed
+
+
+def _merge_memories_filters(base: Dict[str, Any], extra: Dict[str, Any]) -> Dict[str, Any]:
+    merged = dict(base)
+    for key, value in extra.items():
+        if key in merged and isinstance(merged[key], dict) and isinstance(value, dict):
+            merged[key] = {**merged[key], **value}
+        else:
+            merged[key] = value
+    return merged
+
+
+def _payload_expired(payload: Optional[Dict[str, Any]]) -> bool:
+    if not payload:
+        return False
+    expiration_date = payload.get("expiration_date")
+    if not expiration_date:
+        return False
+    try:
+        return date.fromisoformat(str(expiration_date)) < datetime.now(timezone.utc).date()
+    except ValueError:
+        return False
+
+
+def _memories_response(
+    results: List[Dict[str, Any]],
+    page: int,
+    page_size: int,
+    total: int,
+    show_expired: bool,
+) -> Dict[str, Any]:
+    return {
+        "results": results,
+        "page": page,
+        "page_size": page_size,
+        "total": total,
+        "has_next": page * page_size < total,
+        "show_expired": show_expired,
+    }
+
+
+def _list_rows(store: Any, filters: Optional[Dict[str, Any]], show_expired: bool) -> List[Any]:
+    fetch = _unwrap_rows(store.list(filters=filters or None, top_k=ALL_MEMORIES_LIMIT))
+    if show_expired is False:
+        fetch = [row for row in fetch if not _payload_expired(getattr(row, "payload", None))]
+    fetch.sort(key=lambda row: str(getattr(row, "id", "") or ""))
+    return fetch
+
+
+def _list_all_memories(
+    page: Optional[int],
+    page_size: Optional[int],
+    filters: Dict[str, Any],
+    include_vector: bool,
+    show_expired: bool,
+) -> Dict[str, Any]:
+    store = get_memory_instance().vector_store
+    page_size = page_size or DEFAULT_MEMORIES_PAGE_SIZE
+    page = page or 1
+    fetch = _list_rows(store, filters, show_expired)
+    total = len(fetch)
+    offset = (page - 1) * page_size
+    results = [_serialize_memory(row, include_vector=include_vector) for row in fetch[offset:offset + page_size]]
+    return _memories_response(results, page, page_size, total, show_expired)
 
 
 @app.get("/memories", summary="Get memories")
@@ -419,24 +502,49 @@ def get_all_memories(
     agent_id: Optional[str] = None,
     top_k: Optional[int] = Query(None, ge=0, le=ALL_MEMORIES_LIMIT),
     show_expired: bool = Query(False),
+    filters: Optional[str] = Query(None, description="JSON object filtering on metadata, e.g. {\"merchantNo\": \"AT\"}."),
+    page: Optional[int] = Query(None, ge=1, description="1-based page number; enable paged response."),
+    page_size: Optional[int] = Query(None, ge=1, le=MAX_MEMORIES_PAGE_SIZE, description="Memories per page."),
+    include_vector: bool = Query(False, description="Attach the stored embedding vector to each memory."),
     _auth=Depends(verify_auth),
 ):
     """Retrieve stored memories. Lists all memories when no identifier is provided (admin only)."""
     try:
+        extra_filters = _parse_memories_filters(filters)
         if not any([user_id, run_id, agent_id]):
             auth_type = getattr(request.state, "auth_type", "none")
             if _auth is not None and _auth.role != "admin" and auth_type not in {"admin_api_key", "disabled"}:
                 raise HTTPException(status_code=403, detail="Admin role required to list all memories.")
             # Admin all-memory listing is intentionally raw; scoped get_all below applies expiry visibility.
-            return _list_all_memories(limit=top_k if top_k is not None else ALL_MEMORIES_LIMIT)
+            if page is not None or page_size is not None or extra_filters or include_vector:
+                response = _list_all_memories(page, page_size, extra_filters, include_vector, show_expired)
+                if not response["has_next"]:
+                    return response
+                if top_k is not None:
+                    response["results"] = response["results"][:top_k]
+                response["has_next"] = False
+                return response
+            legacy = _unwrap_rows(get_memory_instance().vector_store.list(top_k=top_k if top_k is not None else ALL_MEMORIES_LIMIT))
+            return {"results": [_serialize_memory(row) for row in legacy]}
         filters = {
             k: v for k, v in {"user_id": user_id, "run_id": run_id, "agent_id": agent_id}.items() if v
         }
+        if extra_filters:
+            filters = _merge_memories_filters(filters, extra_filters)
         params = {"filters": filters}
         if top_k is not None:
             params["top_k"] = top_k
         params["show_expired"] = show_expired
-        return get_memory_instance().get_all(**params)
+        if page is None and page_size is None and not include_vector:
+            return get_memory_instance().get_all(**params)
+        store = get_memory_instance().vector_store
+        page_size = page_size or DEFAULT_MEMORIES_PAGE_SIZE
+        page = page or 1
+        fetch = _list_rows(store, filters, show_expired)
+        total = len(fetch)
+        offset = (page - 1) * page_size
+        results = [_serialize_memory(row, include_vector=include_vector) for row in fetch[offset:offset + page_size]]
+        return _memories_response(results, page, page_size, total, show_expired)
     except HTTPException:
         raise
     except Exception:
