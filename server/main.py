@@ -20,8 +20,9 @@ from fastapi import Depends, FastAPI, HTTPException, Query, Request
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import JSONResponse, RedirectResponse
 from memory_listing import list_page, serialize_admin
+from memory_similar_pairs import find_similar_pairs
 from models import RequestLog, User
-from pydantic import BaseModel, Field
+from pydantic import BaseModel, Field, StrictInt
 from rate_limit import limiter
 from routers import api_keys as api_keys_router
 from routers import auth as auth_router
@@ -532,6 +533,48 @@ def get_all_memories(
         if top_k is not None:
             params["top_k"] = top_k
         return get_memory_instance().get_all(**params)
+    except HTTPException:
+        raise
+    except Exception:
+        raise upstream_error()
+
+
+class SimilarPairsRequest(BaseModel):
+    merchantNo: str = Field(..., description="商户号。")
+    userId: Optional[str] = Field(None, description="可选，按 payload.user_id 过滤。")
+    seedSubmissionIds: Optional[List[StrictInt]] = Field(
+        None, description="不传则游标分页扫描全库；空数组直接返回空结果；非空则定向计算这些种子。")
+    afterSubmissionId: int = Field(0, ge=0, le=2**63 - 1, description="游标分页起点，仅返回更大的 submissionId。")
+    seedPageSize: int = Field(500, ge=1, le=1000, description="游标分页每批种子数。")
+    topK: int = Field(8, ge=1, le=20, description="每个种子最多返回的相似邻居数。")
+    minScore: float = Field(0.85, description="最低相似度阈值。")
+    layers: Optional[List[str]] = Field(None, description="可选，按 payload.layer 过滤。")
+    showExpired: bool = Field(False, description="是否包含过期记忆。")
+
+
+@app.post("/memories/similar-pairs", summary="查询相似记忆对（只读，仅返回 ID 与相似度）")
+def similar_pairs(request: Request, req: SimilarPairsRequest, _auth=Depends(verify_auth)):
+    """按商户号计算相似 submissionId 对，只返回 ID 与相似度，不返回正文或 payload。
+
+    **游标分页**：不传 `seedSubmissionIds`，按 `afterSubmissionId` 递增扫描全库种子。
+    **定向模式**：传入非空 `seedSubmissionIds` 只计算指定种子；显式空数组直接返回空结果。
+    """
+    auth_type = getattr(request.state, "auth_type", "none")
+    if getattr(_auth, "role", None) != "admin" and auth_type not in {"admin_api_key", "disabled"}:
+        raise HTTPException(status_code=403, detail="Admin role required to list all memories.")
+    try:
+        return find_similar_pairs(
+            get_memory_instance().vector_store,
+            merchant_no=req.merchantNo,
+            user_id=req.userId,
+            seed_submission_ids=req.seedSubmissionIds,
+            after_submission_id=req.afterSubmissionId,
+            seed_page_size=req.seedPageSize,
+            top_k=req.topK,
+            min_score=req.minScore,
+            layers=req.layers,
+            show_expired=req.showExpired,
+        )
     except HTTPException:
         raise
     except Exception:
