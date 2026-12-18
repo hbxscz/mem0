@@ -273,6 +273,16 @@ The OSS REST server exposes the following endpoints. None use the `/v1/` prefix.
 | `POST` | `/search` | Search memories |
 | `POST` | `/reset` | Reset all memories |
 
+### Page through memories in the Antenet fork
+
+On PostgreSQL 16+ with pgvector, `GET /memories` enters paged mode when you supply `page`, `page_size`, `filters`, or `include_vector=true`. Other requests keep the existing response and `top_k` behavior. Combining `top_k` with paged mode returns HTTP 400.
+
+For example, `GET /memories?user_id=u&page=2&page_size=50` returns `results`, `page`, `page_size`, `total`, `has_next`, and `show_expired`. Pages start at 1 and default to 100 rows (maximum 500). Results sort by `created_at` descending, nulls last, then `id` ascending. `total` counts all matches even on an empty page. Only `include_vector=true` adds each returned row's `vector` array.
+
+Supply literal `user_id`, `agent_id`, or `run_id` values to restrict scope. Scoped reads hide dates before today (UTC) unless `show_expired=true`. Without identifiers, only admins or deployments with authentication disabled can list memories. This raw view always includes expired memories and reports `show_expired=true`.
+
+Pass `filters` as a URL-encoded JSON object such as `{"tag":"work","priority":{"gte":2}}`. Keys match top-level metadata only. Conditions are combined with AND. Use scalar equality, `*` for existence, a nonempty list for membership, or `eq`, `ne`, `in`, `nin`, `gt`, `gte`, `lt`, `lte`, `contains`, and `icontains`. Numeric comparisons take numbers and ignore nonnumeric text. Group nonempty arrays of conditions with `$and`, `$or`, or `$not` (negated OR). Invalid filters and reserved fields, including entity IDs, return HTTP 400.
+
 ### Authentication
 
 | Method | Path | Description |

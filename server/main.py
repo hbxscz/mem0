@@ -1,10 +1,8 @@
 import asyncio
-import json
 import logging
 import os
 import time
-from datetime import date, datetime, timezone
-from typing import Any, Dict, List, Optional
+from typing import Annotated, Any, Dict, List, Optional, Union
 
 import telemetry
 from auth import ADMIN_API_KEY, AUTH_DISABLED, JWT_SECRET, require_admin, verify_auth
@@ -21,6 +19,7 @@ from errors import (
 from fastapi import Depends, FastAPI, HTTPException, Query, Request
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import JSONResponse, RedirectResponse
+from memory_listing import list_page, serialize_admin
 from models import RequestLog, User
 from pydantic import BaseModel, Field
 from rate_limit import limiter
@@ -390,26 +389,6 @@ def add_memory(memory_create: MemoryCreate, _auth=Depends(verify_auth)):
 ALL_MEMORIES_LIMIT = 1000
 MAX_MEMORIES_PAGE_SIZE = 500
 DEFAULT_MEMORIES_PAGE_SIZE = 100
-_RESERVED_PAYLOAD_KEYS = {"data", "user_id", "agent_id", "run_id", "hash", "created_at", "updated_at", "expiration_date"}
-
-
-def _serialize_memory(row: Any, include_vector: bool = False) -> Dict[str, Any]:
-    payload = getattr(row, "payload", None) or {}
-    item = {
-        "id": getattr(row, "id", None),
-        "memory": payload.get("data"),
-        "user_id": payload.get("user_id"),
-        "agent_id": payload.get("agent_id"),
-        "run_id": payload.get("run_id"),
-        "hash": payload.get("hash"),
-        "expiration_date": payload.get("expiration_date"),
-        "metadata": {k: v for k, v in payload.items() if k not in _RESERVED_PAYLOAD_KEYS},
-        "created_at": payload.get("created_at"),
-        "updated_at": payload.get("updated_at"),
-    }
-    if include_vector:
-        item["vector"] = getattr(row, "vector", None)
-    return item
 
 
 def _unwrap_rows(results: Any) -> List[Any]:
@@ -418,133 +397,141 @@ def _unwrap_rows(results: Any) -> List[Any]:
     return results or []
 
 
-def _parse_memories_filters(raw: Optional[str]) -> Dict[str, Any]:
-    if raw is None or not raw.strip():
-        return {}
-    try:
-        parsed = json.loads(raw)
-    except json.JSONDecodeError as exc:
-        raise HTTPException(status_code=400, detail="filters must be a JSON object.") from exc
-    if not isinstance(parsed, dict):
-        raise HTTPException(status_code=400, detail="filters must be a JSON object.")
-    return parsed
+class ListedMemory(BaseModel):
+    id: str
+    memory: Optional[str] = None
+    user_id: Optional[str] = None
+    run_id: Optional[str] = None
+    agent_id: Optional[str] = None
+    actor_id: Optional[str] = None
+    role: Optional[str] = None
+    attributed_to: Optional[str] = None
+    hash: Optional[str] = None
+    metadata: Optional[Dict[str, Any]] = None
+    created_at: Optional[str] = None
+    updated_at: Optional[str] = None
+    expiration_date: Optional[str] = None
+    vector: Optional[List[float]] = Field(None, description="仅 include_vector=true 时返回。当前模型为 1536 维。")
 
 
-def _merge_memories_filters(base: Dict[str, Any], extra: Dict[str, Any]) -> Dict[str, Any]:
-    merged = dict(base)
-    for key, value in extra.items():
-        if key in merged and isinstance(merged[key], dict) and isinstance(value, dict):
-            merged[key] = {**merged[key], **value}
-        else:
-            merged[key] = value
-    return merged
+class MemoryListResponse(BaseModel):
+    results: List[ListedMemory]
 
 
-def _payload_expired(payload: Optional[Dict[str, Any]]) -> bool:
-    if not payload:
-        return False
-    expiration_date = payload.get("expiration_date")
-    if not expiration_date:
-        return False
-    try:
-        return date.fromisoformat(str(expiration_date)) < datetime.now(timezone.utc).date()
-    except ValueError:
-        return False
+class MemoryPage(MemoryListResponse):
+    page: int = Field(ge=1, description="当前页码，从 1 开始。")
+    page_size: int = Field(ge=1, le=MAX_MEMORIES_PAGE_SIZE, description="每页最多返回的记录数。")
+    total: int = Field(ge=0, description="符合条件的记录总数，页码越界时仍返回总数。")
+    has_next: bool = Field(description="是否还有下一页。")
+    show_expired: bool = Field(description="本次查询是否包含过期记忆。")
 
 
-def _memories_response(
-    results: List[Dict[str, Any]],
-    page: int,
-    page_size: int,
-    total: int,
-    show_expired: bool,
-) -> Dict[str, Any]:
-    return {
-        "results": results,
-        "page": page,
-        "page_size": page_size,
-        "total": total,
-        "has_next": page * page_size < total,
-        "show_expired": show_expired,
-    }
+_MEMORY_EXAMPLE = {
+    "id": "00000000-0000-4000-8000-000000000001",
+    "memory": "每周一生成库存报告。",
+    "user_id": "demo-user",
+    "metadata": {"merchantNo": "DEMO", "priority": 3},
+}
 
 
-def _list_rows(store: Any, filters: Optional[Dict[str, Any]], show_expired: bool) -> List[Any]:
-    fetch = _unwrap_rows(store.list(filters=filters or None, top_k=ALL_MEMORIES_LIMIT))
-    if show_expired is False:
-        fetch = [row for row in fetch if not _payload_expired(getattr(row, "payload", None))]
-    fetch.sort(key=lambda row: str(getattr(row, "id", "") or ""))
-    return fetch
-
-
-def _list_all_memories(
-    page: Optional[int],
-    page_size: Optional[int],
-    filters: Dict[str, Any],
-    include_vector: bool,
-    show_expired: bool,
-) -> Dict[str, Any]:
-    store = get_memory_instance().vector_store
-    page_size = page_size or DEFAULT_MEMORIES_PAGE_SIZE
-    page = page or 1
-    fetch = _list_rows(store, filters, show_expired)
-    total = len(fetch)
-    offset = (page - 1) * page_size
-    results = [_serialize_memory(row, include_vector=include_vector) for row in fetch[offset:offset + page_size]]
-    return _memories_response(results, page, page_size, total, show_expired)
-
-
-@app.get("/memories", summary="Get memories")
+@app.get(
+    "/memories",
+    summary="查询记忆列表（分页、元数据过滤、向量）",
+    responses={
+        200: {
+            "model": Union[MemoryPage, MemoryListResponse],
+            "description": "普通查询只返回 results。分页查询还返回页码、总数和下一页标记。",
+            "content": {"application/json": {"examples": {
+                "page": {
+                    "summary": "分页查询",
+                    "value": {
+                        "results": [_MEMORY_EXAMPLE],
+                        "page": 1, "page_size": 1, "total": 3, "has_next": True, "show_expired": False,
+                    },
+                },
+                "legacy": {"summary": "普通查询", "value": {"results": [_MEMORY_EXAMPLE]}},
+                "vector": {
+                    "summary": "带向量的分页查询（示例只展示前 3 维）",
+                    "value": {
+                        "results": [{**_MEMORY_EXAMPLE, "vector": [0.012, -0.034, 0.056]}],
+                        "page": 1, "page_size": 20, "total": 1, "has_next": False, "show_expired": False,
+                    },
+                },
+            }}},
+        },
+        400: {"description": "过滤条件或实体标识无效，或在分页模式下使用了 top_k。"},
+        401: {"description": "请在 Authorize 中提供有效的 Bearer 令牌或 X-API-Key。"},
+        403: {"description": "不指定实体标识时，需管理员权限。"},
+        502: {"description": "后端查询失败。"},
+    },
+)
 def get_all_memories(
     request: Request,
-    user_id: Optional[str] = None,
-    run_id: Optional[str] = None,
-    agent_id: Optional[str] = None,
-    top_k: Optional[int] = Query(None, ge=0, le=ALL_MEMORIES_LIMIT),
-    show_expired: bool = Query(False),
-    filters: Optional[str] = Query(None, description="JSON object filtering on metadata, e.g. {\"merchantNo\": \"AT\"}."),
-    page: Optional[int] = Query(None, ge=1, description="1-based page number; enable paged response."),
-    page_size: Optional[int] = Query(None, ge=1, le=MAX_MEMORIES_PAGE_SIZE, description="Memories per page."),
-    include_vector: bool = Query(False, description="Attach the stored embedding vector to each memory."),
+    user_id: Annotated[Optional[str], Query(description="用户标识，例如 demo-user。")] = None,
+    run_id: Annotated[Optional[str], Query(description="运行标识。与其他标识同时指定时须全部匹配。")] = None,
+    agent_id: Annotated[Optional[str], Query(description="智能体标识。")] = None,
+    top_k: Optional[int] = Query(
+        None, ge=0, le=ALL_MEMORIES_LIMIT, description="普通查询的条数上限。有实体标识默认 20 条，否则默认 1000 条。",
+    ),
+    show_expired: bool = Query(False, description="指定实体时，设为 true 可包含过期记忆。管理员全量查询始终包含过期记忆。"),
+    filters: Optional[str] = Query(
+        None, description='填写 JSON 对象，例如 `{"merchantNo":"DEMO","priority":{"gte":2}}`。只填写 metadata 内的字段。',
+    ),
+    page: Optional[int] = Query(None, ge=1, description="页码，从 1 开始。分页模式默认第 1 页。"),
+    page_size: Optional[int] = Query(
+        None, ge=1, le=MAX_MEMORIES_PAGE_SIZE, description="每页 1 到 500 条，分页模式默认 100 条。",
+    ),
+    include_vector: bool = Query(False, description="设为 true 时返回当前页的存储向量。默认省略 vector 字段。"),
     _auth=Depends(verify_auth),
 ):
-    """Retrieve stored memories. Lists all memories when no identifier is provided (admin only)."""
+    """指定 `user_id`、`run_id` 或 `agent_id` 查询记忆。启用认证时，仅管理员可省略全部标识。
+
+    **普通查询**：不传分页和过滤参数，默认不返回向量。可用 `top_k` 限制条数。
+
+    **分页查询**：传入 `page`、`page_size`、`filters` 中任一参数，或设置 `include_vector=true`。
+    不要同时传 `top_k`，否则返回 400。先按创建时间降序排列，时间相同时按 ID 升序排列。
+    `has_next=true` 时将 `page` 加 1。超出末页时 `results` 为空。
+
+    **按元数据过滤**：在 Try it out 中直接填写 JSON。自行拼接 URL 时，对 `filters` 的值进行 URL 编码。
+    多个字段同时匹配。实体标识单独填写，不要放入 `filters`。
+
+    - 精确匹配：`{"merchantNo":"DEMO"}`
+    - 多值匹配：`{"submissionId":{"in":[101,102]}}`
+    - 数值范围：`{"priority":{"gte":2,"lt":5}}`
+    - 还支持 `eq`、`ne`、`nin`、`gt`、`lte`、`contains`、`icontains` 和 `"*"`（字段存在）。
+    - 用 `$and`、`$or`、`$not` 组合条件。示例：`{"$or":[{"tag":"A"},{"tag":"B"}]}`。
+
+    **示例**：`GET /memories?user_id=demo-user&page=1&page_size=20&include_vector=true`
+    """
     try:
-        extra_filters = _parse_memories_filters(filters)
-        if not any([user_id, run_id, agent_id]):
+        scope = {k: v for k, v in {"user_id": user_id, "run_id": run_id, "agent_id": agent_id}.items() if v}
+        # SDK list treats '*' as key existence. Never let an entity become a wildcard.
+        if any(value.strip() == "*" for value in scope.values()):
+            raise HTTPException(400, "A literal entity identifier is required.")
+        if not scope:
             auth_type = getattr(request.state, "auth_type", "none")
-            if _auth is not None and _auth.role != "admin" and auth_type not in {"admin_api_key", "disabled"}:
+            if getattr(_auth, "role", None) != "admin" and auth_type not in {"admin_api_key", "disabled"}:
                 raise HTTPException(status_code=403, detail="Admin role required to list all memories.")
-            # Admin all-memory listing is intentionally raw; scoped get_all below applies expiry visibility.
-            if page is not None or page_size is not None or extra_filters or include_vector:
-                response = _list_all_memories(page, page_size, extra_filters, include_vector, show_expired)
-                if not response["has_next"]:
-                    return response
-                if top_k is not None:
-                    response["results"] = response["results"][:top_k]
-                response["has_next"] = False
-                return response
-            legacy = _unwrap_rows(get_memory_instance().vector_store.list(top_k=top_k if top_k is not None else ALL_MEMORIES_LIMIT))
-            return {"results": [_serialize_memory(row) for row in legacy]}
-        filters = {
-            k: v for k, v in {"user_id": user_id, "run_id": run_id, "agent_id": agent_id}.items() if v
-        }
-        if extra_filters:
-            filters = _merge_memories_filters(filters, extra_filters)
-        params = {"filters": filters}
+        if page is not None or page_size is not None or filters is not None or include_vector:
+            if top_k is not None:
+                raise HTTPException(status_code=400, detail="Use page_size instead of top_k for paged requests.")
+            return list_page(
+                get_memory_instance().vector_store,
+                scope,
+                filters,
+                page or 1,
+                page_size or DEFAULT_MEMORIES_PAGE_SIZE,
+                include_vector,
+                show_expired,
+            )
+        if not scope:
+            limit = top_k if top_k is not None else ALL_MEMORIES_LIMIT
+            rows = _unwrap_rows(get_memory_instance().vector_store.list(top_k=limit))
+            return {"results": [serialize_admin(row.id, row.payload or {}) for row in rows]}
+        params = {"filters": scope, "show_expired": show_expired}
         if top_k is not None:
             params["top_k"] = top_k
-        params["show_expired"] = show_expired
-        if page is None and page_size is None and not include_vector:
-            return get_memory_instance().get_all(**params)
-        store = get_memory_instance().vector_store
-        page_size = page_size or DEFAULT_MEMORIES_PAGE_SIZE
-        page = page or 1
-        fetch = _list_rows(store, filters, show_expired)
-        total = len(fetch)
-        offset = (page - 1) * page_size
-        results = [_serialize_memory(row, include_vector=include_vector) for row in fetch[offset:offset + page_size]]
-        return _memories_response(results, page, page_size, total, show_expired)
+        return get_memory_instance().get_all(**params)
     except HTTPException:
         raise
     except Exception:

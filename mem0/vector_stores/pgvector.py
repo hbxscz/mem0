@@ -141,7 +141,6 @@ class OutputData(BaseModel):
     id: Optional[str]
     score: Optional[float]
     payload: Optional[dict]
-    vector: Optional[List[float]] = None
 
 
 class PGVector(VectorStoreBase):
@@ -536,7 +535,7 @@ class PGVector(VectorStoreBase):
         with self._get_cursor() as cur:
             cur.execute(
                 sql.SQL("""
-                SELECT id, payload, vector
+                SELECT id, payload
                 FROM {}
                 {}
                 LIMIT %s
@@ -544,7 +543,7 @@ class PGVector(VectorStoreBase):
                 (*filter_params, top_k),
             )
             results = cur.fetchall()
-        return [[OutputData(id=str(r[0]), score=None, payload=r[1], vector=list(r[2]) if r[2] is not None else None) for r in results]]
+        return [[OutputData(id=str(r[0]), score=None, payload=r[1]) for r in results]]
 
     def __del__(self) -> None:
         """
