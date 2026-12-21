@@ -10,7 +10,8 @@
 - **Content-Type**：`application/json`
 - **鉴权**：`X-API-Key: <API_KEY>`（或 `Authorization: Bearer <JWT>`）
   - 要求具备 `admin` 角色，或使用 `ADMIN_API_KEY`（与未限定 scope 的 `GET /memories` 权限一致）；普通用户 Key 返回 `403`。
-- **只读与超时**：服务端在只读事务中执行，内置 `statement_timeout = 30s`。
+- **只读与超时**：查询在只读事务中执行。`statement_timeout = 30s` 限制单条 SQL 的执行时间，不包括等待连接池分配连接的时间。
+- **近似检索**：服务端先过滤候选，再限制近邻数量。pgvector 0.8.0 及以上版本支持 HNSW 迭代扫描。本接口仅在当前事务内启用 `strict_order`，过滤后候选不足时继续搜索，直到找到足够的候选或达到扫描上限。这不能保证找出所有符合阈值的配对。
 - **隐私边界**：响应**仅返回 `submissionId` 对与相似度**，不返回记忆正文或 `payload`。
 
 ---
@@ -133,9 +134,9 @@ curl -sS -X POST "${MEM0_BASE_URL}/memories/similar-pairs" \
 |---|---|---|
 | `200` | 查询成功 | 正常解析 `results`、`seedCount`、`nextAfterSubmissionId`、`hasMore` |
 | `400` / `422` | 参数非法（`merchantNo` 含空格、`seedSubmissionIds` 超 1000 或含 `<=0`/布尔值、`topK` 超 `[1,20]`、`minScore` 超 `[0.5,1.0]` 或 `NaN` 等） | 属于调用方参数错误，不重试 |
-| `401` | 缺少或无效 `X-API-Key` | 检查配置 `agent.memory-submission.mem0.api-key` |
-| `403` | 当前 Key 非管理员角色 | 更换管理员 Key / `ADMIN_API_KEY` |
-| `404` | Mem0 服务端尚未发布本接口 | ERP 侧可平滑降级回退至旧 `POST /search` 逐条召回 |
+| `401` | 缺少或无效 `X-API-Key` | 检查配置 `agent.memory-submission.mem0.api-key`，不要回退到 `/search` |
+| `403` | 当前 Key 非管理员角色 | 检查管理员权限或 `ADMIN_API_KEY`，不要回退到 `/search` |
+| `404` / `405` | 旧版可能没有此路由，或将路径匹配到不支持 `POST` 的 `/memories/{memory_id}` | 确认请求地址和方法正确、服务端尚未发布本接口后，可回退到 `POST /search` 逐条召回 |
 | `500` / `502` / `504` | 数据库超时（>30s）或服务异常 | 记录 `mem0Errors` 并降级跳过，不中断扫描主流程 |
 
 ---
@@ -167,7 +168,6 @@ curl -sS -X POST "${MEM0_BASE_URL}/memories/similar-pairs" \
        cursor = page.nextAfterSubmissionId();
    }
    ```
-5. **性能参考**（基于当前 2 万行 `public.memories` 实测）：
-   - `seedPageSize = 500` 单页耗时约 **0.6 ~ 0.9 秒**；
-   - 全库 20,155 条约 41 页，总耗时约 **25 ~ 40 秒**；
+5. **分页与耗时**：
+   - 建议从 `seedPageSize = 500` 开始，按 `hasMore` 串行翻页。过滤后剩余的候选越少，HNSW 可能需要扫描的行数越多。若单页频繁超时，先减小 `seedPageSize`。
    - 阈值参考（5,000 种子实测分布）：`>= 0.85` 约 445 对（性价比最高），`>= 0.92` 约 147 对（高度重复集中区），`0.78 ~ 0.85` 可按需仅对 L1–L3 规则层放宽。

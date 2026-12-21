@@ -260,6 +260,27 @@ class SimilarPairsTest(unittest.TestCase):
         self.assertEqual(cursor["seedCount"], 4)
         self.assertFalse(cursor["hasMore"])
 
+    def test_candidate_filters_apply_before_nearest_neighbor_limit(self):
+        rows = [
+            (payload(1, merchant="M_FILTER", layer="L1"), vec(1, 0)),
+            (payload(2, merchant="M_FILTER", layer="L1"), vec(*direction(10))),
+        ]
+        rows.extend(
+            (payload(100 + index, merchant="M_OTHER", layer="L2"), vec(*direction(index / 10)))
+            for index in range(1, 20)
+        )
+        self.make_table(rows)
+
+        result = self.post({
+            "merchantNo": "M_FILTER", "layers": ["L1"], "topK": 8, "minScore": 0.9,
+        })
+
+        self.assertEqual(result["seedCount"], 2)
+        self.assertEqual(len(result["results"]), 1)
+        pair = result["results"][0]
+        self.assertEqual((pair["leftId"], pair["rightId"], pair["isScoreOne"]), (1, 2, False))
+        self.assertAlmostEqual(pair["score"], math.cos(math.radians(10)), places=6)
+
     def test_filters_score_one_and_ordering(self):
         rows = [
             (payload(10, merchant="M_F", user_id="u1", layer="L1"), vec(1, 0)),
@@ -365,6 +386,31 @@ class SimilarPairsTest(unittest.TestCase):
         )
         self.assertIn(response.status_code, (400, 422), response.text)
 
+    def test_filtered_hnsw_continues_past_initial_search(self):
+        # Both valid rows are farther apart than any of the excluded layer's rows.
+        rows = [(payload(1, layer="L1"), vec(1, 0)), (payload(2, layer="L1"), vec(*direction(10)))]
+        rows.extend((payload(i, layer="L2"), vec(*direction(i / 10))) for i in range(3, 83))
+        name = self.make_table(rows, hnsw=True)
+        query, params = self.similar_pairs._build_query(name, "M", None, [1], 0, 500, 8, 0.9, ["L1"], False)
+        settings = "SELECT current_setting('enable_seqscan'), current_setting('jit'), current_setting('hnsw.iterative_scan')"
+        with self.pool.connection() as conn:
+            before = conn.execute(settings).fetchone()
+        with self.pool.connection() as conn, conn.cursor() as cursor:
+            self.similar_pairs._configure_search(cursor)
+            cursor.execute("SET LOCAL hnsw.ef_search = 40")
+            cursor.execute("SET LOCAL hnsw.iterative_scan = off")
+            plan = cursor.execute(sql.SQL("EXPLAIN (FORMAT JSON) ") + query, params).fetchone()[0]
+            self.assertIn(name + "_hnsw", json.dumps(plan))
+            # Without iteration the first 40 hits are all ineligible.
+            self.assertIsNone(cursor.execute(query, params).fetchone()[1])
+        for ids in ([1], None):
+            result = self.post({"merchantNo": "M", "layers": ["L1"], "minScore": 0.9, "seedSubmissionIds": ids})
+            self.assertEqual([(p["leftId"], p["rightId"]) for p in result["results"]], [(1, 2)])
+            self.assertEqual(result["seedCount"], 1 if ids else 2)
+            # The single-connection pool must restore all local settings on checkout.
+            with self.pool.connection() as conn:
+                self.assertEqual(conn.execute(settings).fetchone(), before)
+
     def test_lateral_uses_hnsw_index(self):
         rows = [
             (payload(sub, merchant="M_HNSW"), vec(*direction((sub * 37) % 360)))
@@ -375,7 +421,7 @@ class SimilarPairsTest(unittest.TestCase):
             name, "M_HNSW", None, [1], 0, 500, 8, 0.85, None, False,
         )
         with self.pool.connection() as conn, conn.cursor() as cursor:
-            cursor.execute("SET LOCAL enable_seqscan = off")
+            self.similar_pairs._configure_search(cursor)
             cursor.execute(sql.SQL("EXPLAIN (FORMAT JSON) ") + query, params)
             row = cursor.fetchone()
         plan = row[0]
@@ -398,6 +444,7 @@ class SimilarPairsTest(unittest.TestCase):
         self.assertTrue(index_nodes, json.dumps(plan, ensure_ascii=False)[:4000])
         for node, parent in index_nodes:
             self.assertEqual(node.get("Relation Name"), name)
+            self.assertEqual(node.get("Alias"), "m")
             self.assertEqual(parent.get("Node Type"), "Limit")
             self.assertNotEqual(parent.get("Node Type"), "Seq Scan")
         self.assertFalse(any("Seq Scan" in json.dumps(parent) for _, parent in index_nodes))

@@ -93,8 +93,8 @@ def _build_query(collection_name: str, merchant_no: str, user_id: Optional[str],
     params.append(batch_limit)
     params.append(seed_page_size)
     params.append(directed)
+    cand_where = _filters("m.payload", params, merchant_no, user_id, layers, show_expired, today)
     params.append(near_limit)
-    cand_where = _filters("p.payload", params, merchant_no, user_id, layers, show_expired, today)
     params.append(top_k)
     params.append(min_score)
 
@@ -130,11 +130,14 @@ def _build_query(collection_name: str, merchant_no: str, user_id: Optional[str],
             CROSS JOIN LATERAL (
                 SELECT m.id, m.payload, (m.vector <=> s.vector) AS dist
                 FROM {table} m
+                WHERE m.vector IS NOT NULL
+                  AND m.id <> s.id
+                  AND {candidate_sub_id} IS NOT NULL
+                  AND {candidate_sub_id} <> s.sub_id
+                  AND {cand_where}
                 ORDER BY m.vector <=> s.vector
                 LIMIT %s
             ) p
-            WHERE p.id <> s.id
-              AND {cand_where}
         ), dedup AS (
             SELECT seed_sub_id, cand_sub_id, min(dist) AS dist
             FROM near
@@ -164,9 +167,21 @@ def _build_query(collection_name: str, merchant_no: str, user_id: Optional[str],
         seed_where=sql.SQL(seed_where),
         seed_extra=sql.SQL(seed_extra),
         cand_sub_id=sql.SQL(_sub_id("p.payload")),
+        candidate_sub_id=sql.SQL(_sub_id("m.payload")),
         cand_where=sql.SQL(cand_where),
     )
     return query, params
+
+
+def _configure_search(cursor):
+    cursor.execute("SET TRANSACTION READ ONLY")
+    cursor.execute(f"SET LOCAL statement_timeout = '{_STATEMENT_TIMEOUT}'")
+    # JSON filters can make the planner prefer a full candidate scan for every seed.
+    cursor.execute("SET LOCAL enable_seqscan = off")
+    # The unavoidable seed scan now has an inflated cost that would trigger JIT.
+    cursor.execute("SET LOCAL jit = off")
+    # Continue past the first ef_search hits when pgvector filters out unrelated rows.
+    cursor.execute("SET LOCAL hnsw.iterative_scan = 'strict_order'")
 
 
 def find_similar_pairs(store, merchant_no: str, user_id: Optional[str] = None,
@@ -209,8 +224,7 @@ def find_similar_pairs(store, merchant_no: str, user_id: Optional[str] = None,
     )
     with store.connection_pool.connection() as conn:
         with conn.transaction(), conn.cursor() as cursor:
-            cursor.execute("SET TRANSACTION READ ONLY")
-            cursor.execute(f"SET LOCAL statement_timeout = '{_STATEMENT_TIMEOUT}'")
+            _configure_search(cursor)
             cursor.execute(query, params)
             rows = cursor.fetchall()
 
